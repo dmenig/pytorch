@@ -13,8 +13,8 @@ namespace at::native {
 
 namespace {
 
-template <typename scalar_t>
-void cpu_avg_pool(
+template <typename scalar_t, typename accscalar_t>
+void cpu_avg_pool2d(
     const Tensor& output_,
     const Tensor& input_,
     int64_t kW, int64_t kH,
@@ -99,9 +99,8 @@ void cpu_avg_pool(
   }
 }
 
-template <typename scalar_t,
-          typename std::enable_if<!is_reduced_floating_point<scalar_t>::value, int>::type = 0>
-void cpu_avg_pool_channels_last(
+template <typename scalar_t>
+void cpu_avg_pool2d_channels_last(
     const Tensor& output_,
     const Tensor& input_,
     int64_t kW, int64_t kH,
@@ -110,7 +109,7 @@ void cpu_avg_pool_channels_last(
     bool count_include_pad,
     c10::optional<int64_t> divisor_override) {
   TORCH_CHECK(input_.ndimension() == 4,
-              "average pooling with channels last format supports tensors with 4 dims");
+              "2d average pooling with channels last format supports tensors with 4 dims");
   auto memory_format = at::MemoryFormat::ChannelsLast;
   auto input = input_.contiguous(memory_format);
   auto output = output_.contiguous(memory_format);
@@ -213,9 +212,8 @@ void cpu_avg_pool_channels_last(
   }
 }
 
-template <typename scalar_t,
-          typename std::enable_if<is_reduced_floating_point<scalar_t>::value, int>::type = 0>
-void cpu_avg_pool_channels_last(
+template <>
+void cpu_avg_pool2d_channels_last<BFloat16>(
     const Tensor& output_,
     const Tensor& input_,
     int64_t kW, int64_t kH,
@@ -224,7 +222,7 @@ void cpu_avg_pool_channels_last(
     bool count_include_pad,
     c10::optional<int64_t> divisor_override) {
   TORCH_CHECK(input_.ndimension() == 4,
-              "average pooling with channels last format supports tensors with 4 dims");
+              "2d average pooling with channels last format supports tensors with 4 dims");
   auto memory_format = at::MemoryFormat::ChannelsLast;
   auto input = input_.contiguous(memory_format);
   auto output = output_.contiguous(memory_format);
@@ -347,7 +345,7 @@ void cpu_avg_pool_channels_last(
 }
 
 template <typename scalar_t>
-void cpu_avg_pool_backward(
+void cpu_avg_pool2d_backward(
     const Tensor& grad_input_,
     const Tensor& grad_output_,
     int kW, int kH,
@@ -415,7 +413,7 @@ void cpu_avg_pool_backward(
 }
 
 template <typename scalar_t>
-void cpu_avg_pool_backward_channels_last(
+void cpu_avg_pool2d_backward_channels_last(
     const Tensor& grad_input_,
     const Tensor& grad_output_,
     int kW, int kH,
@@ -463,7 +461,7 @@ void cpu_avg_pool_backward_channels_last(
             if(count_include_pad) {
               divide_factor = pool_size;
             } else {
-               divide_factor = (ih1 - ih0) * (iw1 - iw0);
+                divide_factor = (ih1 - ih0) * (iw1 - iw0);
             }
           }
 
@@ -550,5 +548,7 @@ void avg_pool2d_backward_kernel_impl(
 
 REGISTER_DISPATCH(avg_pool2d_kernel, &avg_pool2d_kernel_impl);
 REGISTER_DISPATCH(avg_pool2d_backward_kernel, &avg_pool2d_backward_kernel_impl);
+REGISTER_DISPATCH(avg_pool3d_kernel, &avg_pool3d_kernel_impl);
+REGISTER_DISPATCH(avg_pool3d_backward_kernel, &avg_pool3d_backward_kernel_impl);
 
 } // at::native

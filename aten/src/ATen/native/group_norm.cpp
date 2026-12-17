@@ -158,7 +158,10 @@ std::tuple<Tensor, Tensor, Tensor> native_group_norm_backward(
   }
 
   auto memory_format = group_norm_memory_format(X);
+  // The kernels write dgamma/dbeta in the dtype of the stats. gamma's dtype is
+  // not enough to tell: it can be undefined while beta is fp32.
   auto dparam_options{(gamma.defined() ? gamma.options() : X.options())
+                          .dtype(param_scalar_type(X, mixed_type))
                           .memory_format(MemoryFormat::Contiguous)};
 
   if (!N) {

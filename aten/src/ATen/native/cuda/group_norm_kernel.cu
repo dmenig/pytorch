@@ -42,13 +42,13 @@ __inline__ __device__ T ReduceSum32(T val) {
   return val;
 }
 
-template <int VecSize, typename T, typename T_ACC>
+template <int VecSize, typename T, typename PT, typename T_ACC>
 __global__ void RowwiseMomentsContiguousCUDAKernel(
     int64_t N,
-    T eps,
+    T_ACC eps,
     const T* __restrict__ X,
-    T* __restrict__ mean,
-    T* __restrict__ rstd,
+    PT* __restrict__ mean,
+    PT* __restrict__ rstd,
     T_ACC* __restrict__ mean_acc,
     T_ACC* __restrict__ rstd_acc) {
   using WelfordType = WelfordData<T_ACC, int64_t>;
@@ -86,7 +86,7 @@ __global__ void RowwiseMomentsContiguousCUDAKernel(
   }
   if (threadIdx.x == 0) {
     auto [m2, m1] = welford_op.project(val);
-    T_ACC rstd_val = c10::cuda::compat::rsqrt(m2 + static_cast<T_ACC>(eps));
+    T_ACC rstd_val = c10::cuda::compat::rsqrt(m2 + eps);
     mean[i] = m1;
     rstd[i] = rstd_val;
     // save off the accelerated-precision output, if different
@@ -97,16 +97,16 @@ __global__ void RowwiseMomentsContiguousCUDAKernel(
   }
 }
 
-template <int GroupsPerBlock, typename T, typename T_ACC>
+template <int GroupsPerBlock, typename T, typename PT, typename T_ACC>
 __global__ void RowwiseMomentsChannelsLastSmallDCUDAKernel(
     int64_t C,
     int64_t HxW,
     int64_t D,
     int64_t G,
-    T eps,
+    T_ACC eps,
     const T* __restrict__ X,
-    T* __restrict__ mean,
-    T* __restrict__ rstd,
+    PT* __restrict__ mean,
+    PT* __restrict__ rstd,
     T_ACC* __restrict__ mean_acc,
     T_ACC* __restrict__ rstd_acc) {
   using WelfordType = WelfordData<T_ACC, int64_t>;
@@ -147,8 +147,7 @@ __global__ void RowwiseMomentsChannelsLastSmallDCUDAKernel(
     }
     const int64_t ng = n * G + first_group + threadIdx.x;
     auto [m2, m1] = welford_op.project(val);
-    const T_ACC rstd_val =
-        c10::cuda::compat::rsqrt(m2 + static_cast<T_ACC>(eps));
+    const T_ACC rstd_val = c10::cuda::compat::rsqrt(m2 + eps);
     mean[ng] = m1;
     rstd[ng] = rstd_val;
     if constexpr (!std::is_same_v<T, T_ACC>) {
@@ -158,16 +157,16 @@ __global__ void RowwiseMomentsChannelsLastSmallDCUDAKernel(
   }
 }
 
-template <typename T, typename T_ACC>
+template <typename T, typename PT, typename T_ACC>
 __global__ void RowwiseMomentsChannelsLastCUDAKernel(
     int64_t N,
     int64_t C,
     int64_t HxW,
     int64_t D,
-    T eps,
+    T_ACC eps,
     const T* X,
-    T* mean,
-    T* rstd,
+    PT* mean,
+    PT* rstd,
     T_ACC* mean_acc,
     T_ACC* rstd_acc) {
   using WelfordType = WelfordData<T_ACC, int64_t>;
@@ -207,7 +206,7 @@ __global__ void RowwiseMomentsChannelsLastCUDAKernel(
   }
   if (threadIdx.x == 0) {
     auto [m2, m1] = welford_op.project(val);
-    T_ACC rstd_val = c10::cuda::compat::rsqrt(m2 + static_cast<T_ACC>(eps));
+    T_ACC rstd_val = c10::cuda::compat::rsqrt(m2 + eps);
     mean[ng] = m1;
     rstd[ng] = rstd_val;
     if constexpr (!std::is_same_v<T, T_ACC>) {
@@ -217,7 +216,7 @@ __global__ void RowwiseMomentsChannelsLastCUDAKernel(
   }
 }
 
-template <typename index_t, typename T, typename T_ACC>
+template <typename index_t, typename T, typename PT, typename T_ACC>
 __global__ void GroupNormBackwardChannelsLastCUDAKernel(
     index_t numel,
     index_t G,
@@ -226,8 +225,8 @@ __global__ void GroupNormBackwardChannelsLastCUDAKernel(
     at::cuda::detail::IntDivider<index_t> D_divider,
     const T* __restrict__ dY,
     const T* __restrict__ X,
-    const T* __restrict__ rstd,
-    const T* __restrict__ gamma,
+    const PT* __restrict__ rstd,
+    const PT* __restrict__ gamma,
     const T_ACC* __restrict__ c2,
     const T_ACC* __restrict__ c3,
     T* __restrict__ dX) {
@@ -247,15 +246,15 @@ __global__ void GroupNormBackwardChannelsLastCUDAKernel(
   }
 }
 
-template <typename T, typename T_ACC>
+template <typename PT, typename T_ACC>
 __global__ void ComputeFusedParamsCUDAKernel(
     int64_t N,
     int64_t C,
     int64_t group,
     const T_ACC* mean,
     const T_ACC* rstd,
-    const T* gamma,
-    const T* beta,
+    const PT* gamma,
+    const PT* beta,
     T_ACC* a,
     T_ACC* b) {
   const int64_t index = ((int64_t)blockIdx.x) * blockDim.x + threadIdx.x;
@@ -269,15 +268,15 @@ __global__ void ComputeFusedParamsCUDAKernel(
   }
 }
 
-template <typename T>
+template <typename T, typename PT>
 __global__ void Compute1dBackwardFusedParamsCUDAKernel(
     int64_t C,
     int64_t group,
     const T* dY,
     const T* X,
-    const T* mean,
-    const T* rstd,
-    const T* gamma,
+    const PT* mean,
+    const PT* rstd,
+    const PT* gamma,
     acc_type<T, true>* c2,
     acc_type<T, true>* c3) {
   using T_ACC = acc_type<T, true>;
@@ -315,17 +314,17 @@ __global__ void Compute1dBackwardFusedParamsCUDAKernel(
   }
 }
 
-template <typename T>
+template <typename T, typename PT>
 __global__ void GammaBeta1dBackwardCUDAKernel1(
     int64_t N,
     int64_t C,
     int64_t group,
     const T* dY,
     const T* X,
-    const T* mean,
-    const T* rstd,
-    T* dgamma,
-    T* dbeta) {
+    const PT* mean,
+    const PT* rstd,
+    PT* dgamma,
+    PT* dbeta) {
   using T_ACC = acc_type<T, true>;
   const int64_t c = ((int64_t)blockIdx.x) * blockDim.x + threadIdx.x;
   if (c < C) {
@@ -353,17 +352,17 @@ __global__ void GammaBeta1dBackwardCUDAKernel1(
   }
 }
 
-template <typename T>
+template <typename T, typename PT>
 __global__ void GammaBeta1dBackwardCUDAKernel2(
     int64_t N,
     int64_t C,
     int64_t group,
     const T* dY,
     const T* X,
-    const T* mean,
-    const T* rstd,
-    T* dgamma,
-    T* dbeta) {
+    const PT* mean,
+    const PT* rstd,
+    PT* dgamma,
+    PT* dbeta) {
   using T_ACC = acc_type<T, true>;
   __shared__ T_ACC g_shared[kReduceTileSize][kReduceTileSize + 1];
   __shared__ T_ACC b_shared[kReduceTileSize][kReduceTileSize + 1];
@@ -571,19 +570,18 @@ __global__ void ComputeInternalGradientsChannelsLastFallbackCUDAKernel(
   }
 }
 
-template <typename T>
+template <typename PT, typename T_ACC>
 __global__ void ComputeBackwardFusedParamsCUDAKernel(
     int64_t C,
     int64_t HxW,
     int64_t group,
-    const T* mean,
-    const T* rstd,
-    const T* gamma,
-    const acc_type<T, true>* ds,
-    const acc_type<T, true>* db,
-    acc_type<T, true>* c2,
-    acc_type<T, true>* c3) {
-  using T_ACC = acc_type<T, true>;
+    const PT* mean,
+    const PT* rstd,
+    const PT* gamma,
+    const T_ACC* ds,
+    const T_ACC* db,
+    T_ACC* c2,
+    T_ACC* c3) {
   const int64_t G = group;
   const int64_t D = C / G;
   const int64_t ng = blockIdx.x;
@@ -617,18 +615,17 @@ __global__ void ComputeBackwardFusedParamsCUDAKernel(
   }
 }
 
-template <typename T>
+template <typename PT, typename T_ACC>
 __global__ void GammaBetaBackwardCUDAKernel1(
     int64_t N,
     int64_t C,
     int64_t group,
-    const T* mean,
-    const T* rstd,
-    const acc_type<T, true>* ds,
-    const acc_type<T, true>* db,
-    T* dgamma,
-    T* dbeta) {
-  using T_ACC = acc_type<T, true>;
+    const PT* mean,
+    const PT* rstd,
+    const T_ACC* ds,
+    const T_ACC* db,
+    PT* dgamma,
+    PT* dbeta) {
   const int64_t c = ((int64_t)blockIdx.x) * blockDim.x + threadIdx.x;
   if (c < C) {
     const int64_t G = group;
@@ -652,18 +649,17 @@ __global__ void GammaBetaBackwardCUDAKernel1(
   }
 }
 
-template <typename T>
+template <typename PT, typename T_ACC>
 __global__ void GammaBetaBackwardCUDAKernel2(
     int64_t N,
     int64_t C,
     int64_t group,
-    const T* mean,
-    const T* rstd,
-    const acc_type<T, true>* ds,
-    const acc_type<T, true>* db,
-    T* dgamma,
-    T* dbeta) {
-  using T_ACC = acc_type<T, true>;
+    const PT* mean,
+    const PT* rstd,
+    const T_ACC* ds,
+    const T_ACC* db,
+    PT* dgamma,
+    PT* dbeta) {
   __shared__ T_ACC g_shared[kReduceTileSize][kReduceTileSize + 1];
   __shared__ T_ACC b_shared[kReduceTileSize][kReduceTileSize + 1];
   const int64_t c = ((int64_t)blockIdx.x) * blockDim.x + threadIdx.x;
@@ -741,7 +737,7 @@ __global__ void GammaBetaBackwardCUDAKernel2(
   }
 }
 
-template <typename T, typename T_ACC>
+template <typename T, typename PT, typename T_ACC>
 void GroupNorm1dForward(
     const Tensor& X,
     const Tensor& mean_acc,
@@ -766,7 +762,8 @@ void GroupNorm1dForward(
                     .add_owned_const_input(beta.view({1, G, D}))
                     .build();
     gpu_kernel(
-        iter, [] GPU_LAMBDA(T x, T_ACC mean, T_ACC rstd, T gamma, T beta) -> T {
+        iter,
+        [] GPU_LAMBDA(T x, T_ACC mean, T_ACC rstd, PT gamma, PT beta) -> T {
           return (static_cast<T_ACC>(x) - mean) * rstd *
               static_cast<T_ACC>(gamma) +
               static_cast<T_ACC>(beta);
@@ -781,7 +778,7 @@ void GroupNorm1dForward(
                     .add_owned_input(rstd_acc.view({N, G, 1}))
                     .add_owned_const_input(gamma.view({1, G, D}))
                     .build();
-    gpu_kernel(iter, [] GPU_LAMBDA(T x, T_ACC mean, T_ACC rstd, T gamma) -> T {
+    gpu_kernel(iter, [] GPU_LAMBDA(T x, T_ACC mean, T_ACC rstd, PT gamma) -> T {
       return (static_cast<T_ACC>(x) - mean) * rstd * static_cast<T_ACC>(gamma);
     });
   } else if (beta.defined()) {
@@ -794,7 +791,7 @@ void GroupNorm1dForward(
                     .add_owned_input(rstd_acc.view({N, G, 1}))
                     .add_owned_const_input(beta.view({1, G, D}))
                     .build();
-    gpu_kernel(iter, [] GPU_LAMBDA(T x, T_ACC mean, T_ACC rstd, T beta) -> T {
+    gpu_kernel(iter, [] GPU_LAMBDA(T x, T_ACC mean, T_ACC rstd, PT beta) -> T {
       return (static_cast<T_ACC>(x) - mean) * rstd + static_cast<T_ACC>(beta);
     });
   } else {
@@ -813,7 +810,7 @@ void GroupNorm1dForward(
   AT_CUDA_CHECK(cudaGetLastError());
 }
 
-template <typename T, typename T_ACC = acc_type<T, true>>
+template <typename T, typename PT, typename T_ACC = acc_type<T, true>>
 void GroupNormKernelImplInternal(
     const Tensor& X,
     const Tensor& gamma,
@@ -822,7 +819,7 @@ void GroupNormKernelImplInternal(
     int64_t C,
     int64_t HxW,
     int64_t group,
-    T eps,
+    double eps,
     Tensor& Y,
     Tensor& mean,
     Tensor& rstd) {
@@ -839,8 +836,8 @@ void GroupNormKernelImplInternal(
   const auto kAccTypeOpts{
       X.options().dtype(needMeanAcc ? kFloat : X.scalar_type())};
 
-  T* mean_data = mean.mutable_data_ptr<T>();
-  T* rstd_data = rstd.mutable_data_ptr<T>();
+  PT* mean_data = mean.mutable_data_ptr<PT>();
+  PT* rstd_data = rstd.mutable_data_ptr<PT>();
   Tensor mean_acc = needMeanAcc ? at::empty(mean.sizes(), kAccTypeOpts) : mean;
   Tensor rstd_acc = needMeanAcc ? at::empty(rstd.sizes(), kAccTypeOpts) : rstd;
   T_ACC* mean_acc_data = mean_acc.mutable_data_ptr<T_ACC>();
@@ -857,26 +854,26 @@ void GroupNormKernelImplInternal(
         D * HxW >= cuda_utils::kCUDABlockReduceNumThreads) {
       constexpr int kGroupsPerBlock = 4;
       const int64_t group_blocks = (G + kGroupsPerBlock - 1) / kGroupsPerBlock;
-      RowwiseMomentsChannelsLastSmallDCUDAKernel<kGroupsPerBlock, T, T_ACC>
+      RowwiseMomentsChannelsLastSmallDCUDAKernel<kGroupsPerBlock, T, PT, T_ACC>
           <<<N * group_blocks, kCUDANumThreads, 0, cuda_stream>>>(
               C,
               HxW,
               D,
               G,
-              eps,
+              static_cast<T_ACC>(eps),
               X_data,
               mean_data,
               rstd_data,
               mean_acc_data,
               rstd_acc_data);
     } else {
-      RowwiseMomentsChannelsLastCUDAKernel<T, T_ACC>
+      RowwiseMomentsChannelsLastCUDAKernel<T, PT, T_ACC>
           <<<N * G, num_threads, 0, cuda_stream>>>(
               N,
               C,
               HxW,
               D,
-              eps,
+              static_cast<T_ACC>(eps),
               X_data,
               mean_data,
               rstd_data,
@@ -887,15 +884,15 @@ void GroupNormKernelImplInternal(
     Tensor a = at::empty({N, C}, kAccTypeOpts);
     Tensor b = at::empty({N, C}, kAccTypeOpts);
     const int64_t B = (N * C + kCUDANumThreads - 1) / kCUDANumThreads;
-    ComputeFusedParamsCUDAKernel<T, T_ACC>
+    ComputeFusedParamsCUDAKernel<PT, T_ACC>
         <<<B, kCUDANumThreads, 0, cuda_stream>>>(
             N,
             C,
             G,
             mean_acc_data,
             rstd_acc_data,
-            gamma.defined() ? gamma.const_data_ptr<T>() : nullptr,
-            beta.defined() ? beta.const_data_ptr<T>() : nullptr,
+            gamma.defined() ? gamma.const_data_ptr<PT>() : nullptr,
+            beta.defined() ? beta.const_data_ptr<PT>() : nullptr,
             a.mutable_data_ptr<T_ACC>(),
             b.mutable_data_ptr<T_ACC>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -917,20 +914,20 @@ void GroupNormKernelImplInternal(
   if (D * HxW % kVecSize == 0 &&
       memory::can_vectorize_up_to<T>(reinterpret_cast<const char*>(X_data)) >=
           kVecSize) {
-    RowwiseMomentsContiguousCUDAKernel<kVecSize, T, T_ACC>
+    RowwiseMomentsContiguousCUDAKernel<kVecSize, T, PT, T_ACC>
         <<<N * G, num_threads, 0, cuda_stream>>>(
             D * HxW,
-            eps,
+            static_cast<T_ACC>(eps),
             X_data,
             mean_data,
             rstd_data,
             mean_acc_data,
             rstd_acc_data);
   } else {
-    RowwiseMomentsContiguousCUDAKernel<1, T, T_ACC>
+    RowwiseMomentsContiguousCUDAKernel<1, T, PT, T_ACC>
         <<<N * G, num_threads, 0, cuda_stream>>>(
             D * HxW,
-            eps,
+            static_cast<T_ACC>(eps),
             X_data,
             mean_data,
             rstd_data,
@@ -940,7 +937,7 @@ void GroupNormKernelImplInternal(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   if (HxW == 1) {
-    GroupNorm1dForward<T, T_ACC>(
+    GroupNorm1dForward<T, PT, T_ACC>(
         X, mean_acc, rstd_acc, gamma, beta, N, C, G, Y);
   } else if (!gamma.defined() && !beta.defined()) {
     auto iter = TensorIteratorConfig()
@@ -957,8 +954,9 @@ void GroupNormKernelImplInternal(
   } else {
     Tensor a = at::empty({N, C}, kAccTypeOpts);
     Tensor b = at::empty({N, C}, kAccTypeOpts);
-    const T* gamma_data = gamma.defined() ? gamma.const_data_ptr<T>() : nullptr;
-    const T* beta_data = beta.defined() ? beta.const_data_ptr<T>() : nullptr;
+    const PT* gamma_data =
+        gamma.defined() ? gamma.const_data_ptr<PT>() : nullptr;
+    const PT* beta_data = beta.defined() ? beta.const_data_ptr<PT>() : nullptr;
     T_ACC* a_data = a.mutable_data_ptr<T_ACC>();
     T_ACC* b_data = b.mutable_data_ptr<T_ACC>();
 
@@ -966,7 +964,7 @@ void GroupNormKernelImplInternal(
     // using manual kernel here. Make it using gpu_kernel_multiple_outputs once
     // the issue fixed.
     const int64_t B = (N * C + kCUDANumThreads - 1) / kCUDANumThreads;
-    ComputeFusedParamsCUDAKernel<T, T_ACC>
+    ComputeFusedParamsCUDAKernel<PT, T_ACC>
         <<<B, kCUDANumThreads, 0, cuda_stream>>>(
             N,
             C,
@@ -1006,28 +1004,27 @@ void GroupNormKernelImpl(
     Tensor& Y,
     Tensor& mean,
     Tensor& rstd) {
+  // The stats are allocated in the param dtype (see param_scalar_type in
+  // group_norm.cpp), so they tell whether fp32 params are used over a
+  // reduced-precision input.
+  const bool mixed_type = mean.scalar_type() != X.scalar_type();
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half,
       at::ScalarType::BFloat16,
       X.scalar_type(),
       "GroupNormKernelImpl",
       [&]() {
-        GroupNormKernelImplInternal<scalar_t>(
-            X,
-            gamma,
-            beta,
-            N,
-            C,
-            HxW,
-            group,
-            static_cast<scalar_t>(eps),
-            Y,
-            mean,
-            rstd);
+        if (mixed_type) {
+          GroupNormKernelImplInternal<scalar_t, acc_type<scalar_t, true>>(
+              X, gamma, beta, N, C, HxW, group, eps, Y, mean, rstd);
+        } else {
+          GroupNormKernelImplInternal<scalar_t, scalar_t>(
+              X, gamma, beta, N, C, HxW, group, eps, Y, mean, rstd);
+        }
       });
 }
 
-template <typename T>
+template <typename T, typename PT>
 void GroupNorm1dBackward(
     const Tensor& dY,
     const Tensor& X,
@@ -1045,12 +1042,13 @@ void GroupNorm1dBackward(
   const int64_t D = C / G;
   const T* dY_data = dY.const_data_ptr<T>();
   const T* X_data = X.const_data_ptr<T>();
-  const T* mean_data = mean.const_data_ptr<T>();
-  const T* rstd_data = rstd.const_data_ptr<T>();
+  const PT* mean_data = mean.const_data_ptr<PT>();
+  const PT* rstd_data = rstd.const_data_ptr<PT>();
 
   cudaStream_t cuda_stream = at::cuda::getCurrentCUDAStream();
   if (dX.defined()) {
-    const T* gamma_data = gamma.defined() ? gamma.const_data_ptr<T>() : nullptr;
+    const PT* gamma_data =
+        gamma.defined() ? gamma.const_data_ptr<PT>() : nullptr;
     const auto kAccType =
         (X.scalar_type() == kHalf || X.scalar_type() == kBFloat16)
         ? kFloat
@@ -1062,7 +1060,7 @@ void GroupNorm1dBackward(
     const int64_t num_threads = (C / G) < cuda_utils::kCUDABlockReduceNumThreads
         ? at::cuda::warp_size()
         : cuda_utils::kCUDABlockReduceNumThreads;
-    Compute1dBackwardFusedParamsCUDAKernel<T>
+    Compute1dBackwardFusedParamsCUDAKernel<T, PT>
         <<<N * G, num_threads, 0, cuda_stream>>>(
             C,
             G,
@@ -1089,7 +1087,7 @@ void GroupNorm1dBackward(
                       .build();
       gpu_kernel(
           iter,
-          [] GPU_LAMBDA(T dy, T x, T rstd, T gamma, T_ACC c2, T_ACC c3) -> T {
+          [] GPU_LAMBDA(T dy, T x, PT rstd, PT gamma, T_ACC c2, T_ACC c3) -> T {
             const T_ACC c1 =
                 static_cast<T_ACC>(rstd) * static_cast<T_ACC>(gamma);
             return c1 * static_cast<T_ACC>(dy) + c2 * static_cast<T_ACC>(x) +
@@ -1107,7 +1105,7 @@ void GroupNorm1dBackward(
                       .add_owned_const_input(c3.view({N * G, 1}))
                       .build();
       gpu_kernel(
-          iter, [] GPU_LAMBDA(T dy, T x, T rstd, T_ACC c2, T_ACC c3) -> T {
+          iter, [] GPU_LAMBDA(T dy, T x, PT rstd, T_ACC c2, T_ACC c3) -> T {
             const T_ACC c1 = static_cast<T_ACC>(rstd);
             return c1 * static_cast<T_ACC>(dy) + c2 * static_cast<T_ACC>(x) +
                 c3;
@@ -1115,20 +1113,22 @@ void GroupNorm1dBackward(
     }
   }
   if (dgamma.defined() || dbeta.defined()) {
-    T* dgamma_data = dgamma.defined() ? dgamma.mutable_data_ptr<T>() : nullptr;
-    T* dbeta_data = dbeta.defined() ? dbeta.mutable_data_ptr<T>() : nullptr;
+    PT* dgamma_data =
+        dgamma.defined() ? dgamma.mutable_data_ptr<PT>() : nullptr;
+    PT* dbeta_data = dbeta.defined() ? dbeta.mutable_data_ptr<PT>() : nullptr;
     if (N <= 128) {
       const int64_t B = (C + kCUDANumThreads - 1) / kCUDANumThreads;
-      GammaBeta1dBackwardCUDAKernel1<T><<<B, kCUDANumThreads, 0, cuda_stream>>>(
-          N,
-          C,
-          G,
-          dY_data,
-          X_data,
-          mean_data,
-          rstd_data,
-          dgamma_data,
-          dbeta_data);
+      GammaBeta1dBackwardCUDAKernel1<T, PT>
+          <<<B, kCUDANumThreads, 0, cuda_stream>>>(
+              N,
+              C,
+              G,
+              dY_data,
+              X_data,
+              mean_data,
+              rstd_data,
+              dgamma_data,
+              dbeta_data);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       const int64_t B = (C + kReduceTileSize - 1) / kReduceTileSize;
@@ -1137,7 +1137,7 @@ void GroupNorm1dBackward(
       // reduce for each col in the tile. So here the blockDim must be (32, 16).
       constexpr int kThreadX = kReduceTileSize;
       constexpr int kThreadY = kReduceTileSize / 2;
-      GammaBeta1dBackwardCUDAKernel2<T>
+      GammaBeta1dBackwardCUDAKernel2<T, PT>
           <<<B, dim3(kThreadX, kThreadY), 0, cuda_stream>>>(
               N,
               C,
@@ -1153,7 +1153,7 @@ void GroupNorm1dBackward(
   }
 }
 
-template <typename T>
+template <typename T, typename PT>
 void GroupNormBackwardKernelImplInternal(
     const Tensor& dY,
     const Tensor& X,
@@ -1179,14 +1179,14 @@ void GroupNormBackwardKernelImplInternal(
 
   const T* dY_data = dY.const_data_ptr<T>();
   const T* X_data = X.const_data_ptr<T>();
-  const T* mean_data = mean.const_data_ptr<T>();
-  const T* rstd_data = rstd.const_data_ptr<T>();
-  const T* gamma_data = gamma.defined() ? gamma.const_data_ptr<T>() : nullptr;
+  const PT* mean_data = mean.const_data_ptr<PT>();
+  const PT* rstd_data = rstd.const_data_ptr<PT>();
+  const PT* gamma_data = gamma.defined() ? gamma.const_data_ptr<PT>() : nullptr;
   const bool channels_last = X.is_contiguous(at::MemoryFormat::ChannelsLast) ||
       X.is_contiguous(at::MemoryFormat::ChannelsLast3d);
 
   if (HxW == 1 && !channels_last) {
-    GroupNorm1dBackward<T>(
+    GroupNorm1dBackward<T, PT>(
         dY, X, mean, rstd, gamma, N, C, G, dX, dgamma, dbeta);
     return;
   }
@@ -1250,7 +1250,7 @@ void GroupNormBackwardKernelImplInternal(
                       .add_owned_const_input(rstd.view({N, G, 1}))
                       .add_owned_const_input(gamma.view({1, G, D}))
                       .build();
-      gpu_kernel(iter, [] GPU_LAMBDA(T rstd, T gamma) -> T_ACC {
+      gpu_kernel(iter, [] GPU_LAMBDA(PT rstd, PT gamma) -> T_ACC {
         return static_cast<T_ACC>(rstd) * static_cast<T_ACC>(gamma);
       });
     }
@@ -1258,7 +1258,7 @@ void GroupNormBackwardKernelImplInternal(
     num_threads = (C / G) < cuda_utils::kCUDABlockReduceNumThreads
         ? warp_size
         : cuda_utils::kCUDABlockReduceNumThreads;
-    ComputeBackwardFusedParamsCUDAKernel<T>
+    ComputeBackwardFusedParamsCUDAKernel<PT, T_ACC>
         <<<N * G, num_threads, 0, cuda_stream>>>(
             C,
             HxW,
@@ -1277,7 +1277,7 @@ void GroupNormBackwardKernelImplInternal(
       const int64_t blocks = (numel + kCUDANumThreads - 1) / kCUDANumThreads;
       if (at::cuda::detail::canUse32BitIndexMath(X)) {
         using index_t = uint32_t;
-        GroupNormBackwardChannelsLastCUDAKernel<index_t, T, T_ACC>
+        GroupNormBackwardChannelsLastCUDAKernel<index_t, T, PT, T_ACC>
             <<<blocks, kCUDANumThreads, 0, cuda_stream>>>(
                 static_cast<index_t>(numel),
                 static_cast<index_t>(G),
@@ -1293,7 +1293,7 @@ void GroupNormBackwardKernelImplInternal(
                 dX.mutable_data_ptr<T>());
       } else {
         using index_t = int64_t;
-        GroupNormBackwardChannelsLastCUDAKernel<index_t, T, T_ACC>
+        GroupNormBackwardChannelsLastCUDAKernel<index_t, T, PT, T_ACC>
             <<<blocks, kCUDANumThreads, 0, cuda_stream>>>(
                 numel,
                 G,
@@ -1344,21 +1344,23 @@ void GroupNormBackwardKernelImplInternal(
     }
   }
   if (dgamma.defined() || dbeta.defined()) {
-    T* dgamma_data = dgamma.defined() ? dgamma.mutable_data_ptr<T>() : nullptr;
-    T* dbeta_data = dbeta.defined() ? dbeta.mutable_data_ptr<T>() : nullptr;
+    PT* dgamma_data =
+        dgamma.defined() ? dgamma.mutable_data_ptr<PT>() : nullptr;
+    PT* dbeta_data = dbeta.defined() ? dbeta.mutable_data_ptr<PT>() : nullptr;
     if (N <= 128) {
       // For small batch size, do colwise reduce directly.
       const int64_t B = (C + kCUDANumThreads - 1) / kCUDANumThreads;
-      GammaBetaBackwardCUDAKernel1<T><<<B, kCUDANumThreads, 0, cuda_stream>>>(
-          N,
-          C,
-          G,
-          mean_data,
-          rstd_data,
-          ds_data,
-          db_data,
-          dgamma_data,
-          dbeta_data);
+      GammaBetaBackwardCUDAKernel1<PT, T_ACC>
+          <<<B, kCUDANumThreads, 0, cuda_stream>>>(
+              N,
+              C,
+              G,
+              mean_data,
+              rstd_data,
+              ds_data,
+              db_data,
+              dgamma_data,
+              dbeta_data);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else {
       const int64_t B = (C + kReduceTileSize - 1) / kReduceTileSize;
@@ -1367,7 +1369,7 @@ void GroupNormBackwardKernelImplInternal(
       // reduce for each col in the tile. So here the blockDim must be (32, 16).
       constexpr int kThreadX = kReduceTileSize;
       constexpr int kThreadY = kReduceTileSize / 2;
-      GammaBetaBackwardCUDAKernel2<T>
+      GammaBetaBackwardCUDAKernel2<PT, T_ACC>
           <<<B, dim3(kThreadX, kThreadY), 0, cuda_stream>>>(
               N,
               C,
@@ -1396,14 +1398,23 @@ void GroupNormBackwardKernelImpl(
     Tensor& dX,
     Tensor& dgamma,
     Tensor& dbeta) {
+  // See GroupNormKernelImpl.
+  const bool mixed_type = mean.scalar_type() != X.scalar_type();
   AT_DISPATCH_FLOATING_TYPES_AND2(
       at::ScalarType::Half,
       at::ScalarType::BFloat16,
       X.scalar_type(),
       "GroupNormBackwardKernelImpl",
       [&]() {
-        GroupNormBackwardKernelImplInternal<scalar_t>(
-            dY, X, mean, rstd, gamma, N, C, HxW, group, dX, dgamma, dbeta);
+        if (mixed_type) {
+          GroupNormBackwardKernelImplInternal<
+              scalar_t,
+              acc_type<scalar_t, true>>(
+              dY, X, mean, rstd, gamma, N, C, HxW, group, dX, dgamma, dbeta);
+        } else {
+          GroupNormBackwardKernelImplInternal<scalar_t, scalar_t>(
+              dY, X, mean, rstd, gamma, N, C, HxW, group, dX, dgamma, dbeta);
+        }
       });
 }
 

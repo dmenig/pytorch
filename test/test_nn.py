@@ -51,7 +51,7 @@ from torch.testing._internal.common_nn import NNTestCase, NewModuleTest, Criteri
     module_tests, criterion_tests, loss_reference_fns, _create_basic_net, \
     ctcloss_reference, get_new_module_tests, single_batch_reference_fn, _test_bfloat16_ops, _test_module_empty_input
 from torch.testing._internal.common_device_type import dtypesIfMPS, instantiate_device_type_tests, dtypes, \
-    dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, \
+    dtypesIfCUDA, precisionOverride, onlyCUDA, onlyCPU, onlyAccelerator, onlyOn, \
     skipCUDAIf, skipCUDAIfMiopen, skipCUDAIfNoCudnn, skipCUDAIfNotRocm, largeMPSBufferTest, skipMPS, \
     onlyNativeDeviceTypes, deviceCountAtLeast, largeTensorTest, expectedFailureMeta, \
     expectedFailureMPS, skipMeta, get_all_device_types, skipCUDAIfNoSparseGeneric, toleranceOverride, tol
@@ -7768,6 +7768,51 @@ class TestNNDeviceType(NNTestCase):
             F.group_norm(x, G).backward(grad)
             F.group_norm(x_cpu, G).backward(grad.cpu())
             self.assertEqual(x.grad, x_cpu.grad)
+
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_group_norm_mixed_dtype(self, device, dtype):
+        # fp32 affine params over a reduced-precision input: the saved stats and
+        # the affine grads stay fp32. Check the stat dtypes directly, since a
+        # differentiable downcast would still surface a fp32 leaf .grad.
+        N, C, G = 2, 8, 4
+        for shape, memory_format in (((N, C, 6, 7), torch.contiguous_format),
+                                     ((N, C, 6, 7), torch.channels_last),
+                                     ((N, C), torch.contiguous_format)):
+            x = torch.randn(shape, device=device, dtype=dtype)
+            x = x.contiguous(memory_format=memory_format).requires_grad_()
+            weight = torch.randn(C, device=device, requires_grad=True)
+            bias = torch.randn(C, device=device, requires_grad=True)
+            grad = torch.randn(shape, device=device, dtype=dtype).contiguous(memory_format=memory_format)
+            out, mean, rstd = torch.native_group_norm(
+                x, weight, bias, N, C, x[0, 0].numel(), G, 1e-5)
+            out.backward(grad)
+            self.assertEqual(out.dtype, dtype)
+            self.assertEqual(mean.dtype, torch.float)
+            self.assertEqual(rstd.dtype, torch.float)
+
+            x_ref = x.detach().float().requires_grad_()
+            weight_ref = weight.detach().clone().requires_grad_()
+            bias_ref = bias.detach().clone().requires_grad_()
+            F.group_norm(x_ref, G, weight_ref, bias_ref).backward(grad.float())
+            self.assertEqual(x.grad, x_ref.grad, atol=2e-2, rtol=2e-2, exact_dtype=False)
+            self.assertEqual(weight.grad, weight_ref.grad, atol=1e-4, rtol=1e-4)
+            self.assertEqual(bias.grad, bias_ref.grad, atol=1e-4, rtol=1e-4)
+
+    @onlyOn(["cpu", "cuda"])
+    @dtypes(torch.half, torch.bfloat16)
+    def test_group_norm_mixed_dtype_bias_only(self, device, dtype):
+        # dgamma/dbeta take the param dtype the kernels read the stats with, so a
+        # fp32 bias with no weight must not fall back to the input's dtype.
+        C = 8
+        for memory_format in (torch.channels_last, torch.contiguous_format):
+            x = torch.randn(2, C, 6, 7, device=device, dtype=dtype)
+            x = x.contiguous(memory_format=memory_format).requires_grad_()
+            bias = torch.randn(C, device=device, dtype=torch.float, requires_grad=True)
+            out = F.group_norm(x, C, None, bias)
+            out.sum().backward()
+            self.assertEqual(out.dtype, dtype)
+            self.assertEqual(bias.grad.dtype, torch.float)
 
     @parametrize_test("instance_norm_cls", [nn.InstanceNorm1d, nn.InstanceNorm2d, nn.InstanceNorm3d], name_fn=lambda c: c.__name__)
     @parametrize_test("no_batch_dim", [True, False])

@@ -52,6 +52,7 @@
 #include <ATen/ops/native_batch_norm_backward.h>
 #include <ATen/ops/native_batch_norm_backward_native.h>
 #include <ATen/ops/native_batch_norm_native.h>
+#include <ATen/ops/native_group_norm.h>
 #include <ATen/ops/_native_batch_norm_legit.h>
 #include <ATen/ops/renorm_native.h>
 #include <ATen/ops/sum.h>
@@ -740,9 +741,49 @@ Tensor instance_norm(
 
  TORCH_CHECK(use_input_stats || (running_mean.defined() && running_var.defined()),
            "Expected running_mean and running_var to be defined when use_input_stats is false");
-  std::vector<SymInt> shape = input.sym_sizes().vec();
   SymInt b = input.sym_size(0);
   SymInt c = input.sym_size(1);
+
+  // Instance norm is group norm with one group per channel. Folding N into C
+  // below needs a contiguous copy of a channels_last input, while the CUDA group
+  // norm kernels keep its layout. The CPU ones are not used because they lose
+  // precision when the mean is large. A symbolic channel count cannot be passed
+  // as the number of groups.
+  const auto memory_format = input.suggest_memory_format();
+  const auto num_groups = c.maybe_as_int();
+  if (input.device().is_cuda() &&
+      (memory_format == MemoryFormat::ChannelsLast ||
+       memory_format == MemoryFormat::ChannelsLast3d) &&
+      !running_mean.defined() && !running_var.defined() &&
+      num_groups.has_value()) {
+    Tensor gamma = weight;
+    Tensor beta = bias;
+    if (at::isReducedFloatingType(input.scalar_type())) {
+      // group_norm only keeps its stats in fp32 if the params are, while
+      // batch_norm always does. Gradients lose accuracy otherwise.
+      if (gamma.defined() && gamma.scalar_type() == input.scalar_type()) {
+        gamma = gamma.to(kFloat);
+      }
+      if (beta.defined() && beta.scalar_type() == input.scalar_type()) {
+        beta = beta.to(kFloat);
+      }
+      if (!gamma.defined() && !beta.defined()) {
+        gamma = input.new_ones({*num_groups}, kFloat);
+      }
+    }
+    // The batching rule of native_group_norm promotes to the params' dtype.
+    return std::get<0>(at::native_group_norm_symint(
+        input,
+        gamma,
+        beta,
+        b,
+        c,
+        c10::multiply_integers(input.sym_sizes().slice(2)),
+        *num_groups,
+        eps)).to(input.scalar_type());
+  }
+
+  std::vector<SymInt> shape = input.sym_sizes().vec();
   shape[1] = b * c;
   shape[0] = SymInt(1);
 

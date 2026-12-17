@@ -7770,6 +7770,116 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(x.grad, x_cpu.grad)
 
     @onlyCUDA
+    @dtypes(torch.float, torch.half)
+    @parametrize_test("affine", [True, False])
+    @parametrize_test("track_running_stats", [True, False])
+    def test_instancenorm_channels_last(self, device, dtype, affine, track_running_stats):
+        tol = {torch.float: 1e-5, torch.half: 1e-2}[dtype]
+        for cls, shape, memory_format in (
+            (nn.InstanceNorm2d, (4, 8, 6, 7), torch.channels_last),
+            (nn.InstanceNorm2d, (4, 1, 6, 7), torch.channels_last),
+            (nn.InstanceNorm3d, (4, 8, 3, 6, 7), torch.channels_last_3d),
+            (nn.InstanceNorm3d, (4, 1, 3, 6, 7), torch.channels_last_3d),
+        ):
+            mod = cls(shape[1], affine=affine, track_running_stats=track_running_stats).to(device)
+            ref_mod = deepcopy(mod)
+            input = torch.randn(shape, device=device, dtype=dtype)
+            input = input.contiguous(memory_format=memory_format).requires_grad_()
+            ref_input = input.detach().contiguous().requires_grad_()
+            grad = torch.randn_like(input)
+
+            out = mod(input)
+            out.backward(grad)
+            ref_out = ref_mod(ref_input)
+            ref_out.backward(grad.contiguous())
+
+            if not track_running_stats:
+                self.assertTrue(out.is_contiguous(memory_format=memory_format))
+                self.assertTrue(input.grad.is_contiguous(memory_format=memory_format))
+            self.assertEqual(out, ref_out, atol=tol, rtol=tol)
+            self.assertEqual(input.grad, ref_input.grad, atol=tol, rtol=tol)
+            for p, ref_p in zip(mod.parameters(), ref_mod.parameters()):
+                self.assertEqual(p.grad, ref_p.grad, atol=tol, rtol=tol)
+            for b, ref_b in zip(mod.buffers(), ref_mod.buffers()):
+                self.assertEqual(b, ref_b, atol=tol, rtol=tol)
+
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    def test_instancenorm_channels_last_autocast(self, device, dtype):
+        # instance_norm is not on an autocast list, so it gets a reduced-precision
+        # input and fp32 params.
+        mod = nn.InstanceNorm3d(8, affine=True).to(device)
+        ref_mod = deepcopy(mod)
+        input = torch.randn(2, 8, 3, 6, 7, device=device, dtype=dtype)
+        input = input.contiguous(memory_format=torch.channels_last_3d)
+        grad = torch.randn_like(input)
+        with torch.autocast("cuda", dtype=dtype):
+            out = mod(input)
+        out.backward(grad)
+        ref_out = ref_mod(input.float().contiguous())
+        ref_out.backward(grad.float().contiguous())
+
+        self.assertEqual(out.dtype, dtype)
+        self.assertTrue(out.is_contiguous(memory_format=torch.channels_last_3d))
+        self.assertEqual(out, ref_out, atol=2e-2, rtol=2e-2, exact_dtype=False)
+        # Summing in fp32 is what keeps these accurate.
+        self.assertEqual(mod.weight.grad, ref_mod.weight.grad, atol=1e-4, rtol=1e-4)
+        self.assertEqual(mod.bias.grad, ref_mod.bias.grad, atol=1e-4, rtol=1e-4)
+
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    @parametrize_test("affine", [True, False])
+    def test_instancenorm_channels_last_reduced_precision_grad(self, device, dtype, affine):
+        # The stats must be kept in fp32 even if the params are not. Errors in
+        # them only show in the gradients when the means are not zero.
+        C = 32
+        input = torch.randn(2, C, 16, 16, 16, device=device) + 10
+        input = input.to(dtype).contiguous(memory_format=torch.channels_last_3d).requires_grad_()
+        grad = (torch.randn_like(input) + 0.5).to(dtype)
+        mod = nn.InstanceNorm3d(C, affine=affine).to(device, dtype)
+        mod(input).backward(grad)
+
+        ref_input = input.detach().double().contiguous().requires_grad_()
+        ref_mod = nn.InstanceNorm3d(C, affine=affine).to(device, torch.double)
+        ref_mod(ref_input).backward(grad.double().contiguous())
+
+        tol = 1e-2
+        for g, ref_g in [(input.grad, ref_input.grad)] + [
+            (p.grad, ref_p.grad) for p, ref_p in zip(mod.parameters(), ref_mod.parameters())
+        ]:
+            self.assertEqual(g.dtype, dtype)
+            scale = ref_g.abs().max()
+            self.assertEqual(g / scale, ref_g / scale, atol=tol, rtol=0, exact_dtype=False)
+
+    @onlyCUDA
+    @dtypes(torch.half, torch.bfloat16)
+    @parametrize_test("affine", [True, False])
+    def test_instancenorm_channels_last_vmap(self, device, dtype, affine):
+        B, C = 3, 8
+        # Each input[i] is channels_last.
+        input = torch.randn(B * 2, C, 6, 7, device=device, dtype=dtype)
+        input = input.contiguous(memory_format=torch.channels_last).view(B, 2, C, 6, 7)
+        weight = torch.randn(B, C, device=device, dtype=dtype) if affine else None
+
+        def f(x, w):
+            return F.instance_norm(x, weight=w)
+
+        out = torch.vmap(f, in_dims=(0, 0 if affine else None))(input, weight)
+        ref = torch.stack([f(input[i], weight[i] if affine else None) for i in range(B)])
+        self.assertEqual(out, ref, atol=2e-2, rtol=2e-2)
+
+    @onlyOn(["cpu", "cuda"])
+    def test_instancenorm_channels_last_large_mean(self, device):
+        # The mean is large compared to the standard deviation in raw CT volumes,
+        # for example. Compare with a float64 reference.
+        input = torch.randn(2, 8, 24, 24, device=device, dtype=torch.float) + 1000
+        input = input.contiguous(memory_format=torch.channels_last)
+        ref = input.cpu().double()
+        var, avg = torch.var_mean(ref, (2, 3), correction=0, keepdim=True)
+        ref_out = (ref - avg) / (var + 1e-5).sqrt()
+        self.assertEqual(F.instance_norm(input), ref_out, atol=2e-3, rtol=0, exact_dtype=False)
+
+    @onlyCUDA
     @dtypes(torch.float, torch.double)
     @parametrize_test("mean", [0, 1000])
     def test_group_norm_channels_last_staged_reduction(self, device, dtype, mean):

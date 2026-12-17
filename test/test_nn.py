@@ -7754,6 +7754,21 @@ class TestNNDeviceType(NNTestCase):
         if self.device_type == 'cuda':
             self._test_InstanceNorm_cuda_half(nn.InstanceNorm3d, input, device)
 
+    @onlyCUDA
+    @dtypes(torch.double)
+    def test_group_norm_backward_many_groups(self, device, dtype):
+        # CUDA caps the y and z extents of a grid at 65535, so the backward
+        # kernels cannot put one group per block on either of them.
+        G = 70000
+        for shape in ((2, 2 * G), (2, 2 * G, 3)):
+            x = torch.randn(shape, device=device, dtype=dtype, requires_grad=True)
+            x_cpu = x.detach().cpu().requires_grad_()
+            # The gradient of a .sum() loss through a normalization is zero.
+            grad = torch.randn_like(x)
+            F.group_norm(x, G).backward(grad)
+            F.group_norm(x_cpu, G).backward(grad.cpu())
+            self.assertEqual(x.grad, x_cpu.grad)
+
     @parametrize_test("instance_norm_cls", [nn.InstanceNorm1d, nn.InstanceNorm2d, nn.InstanceNorm3d], name_fn=lambda c: c.__name__)
     @parametrize_test("no_batch_dim", [True, False])
     @parametrize_test("affine", [True, False])

@@ -283,9 +283,8 @@ __global__ void Compute1dBackwardFusedParamsCUDAKernel(
   using T_ACC = acc_type<T, true>;
   const int64_t G = group;
   const int64_t D = C / G;
-  const int64_t n = blockIdx.x;
-  const int64_t g = blockIdx.y;
-  const int64_t ng = n * G + g;
+  const int64_t ng = blockIdx.x;
+  const int64_t g = ng % G;
   T_ACC sum1 = 0;
   T_ACC sum2 = 0;
   for (int64_t i = threadIdx.x; i < D; i += blockDim.x) {
@@ -587,9 +586,8 @@ __global__ void ComputeBackwardFusedParamsCUDAKernel(
   using T_ACC = acc_type<T, true>;
   const int64_t G = group;
   const int64_t D = C / G;
-  const int64_t n = blockIdx.x;
-  const int64_t g = blockIdx.y;
-  const int64_t ng = n * G + g;
+  const int64_t ng = blockIdx.x;
+  const int64_t g = ng % G;
   T_ACC sum1 = 0;
   T_ACC sum2 = 0;
   for (int64_t i = threadIdx.x; i < D; i += blockDim.x) {
@@ -1065,7 +1063,7 @@ void GroupNorm1dBackward(
         ? at::cuda::warp_size()
         : cuda_utils::kCUDABlockReduceNumThreads;
     Compute1dBackwardFusedParamsCUDAKernel<T>
-        <<<dim3(N, G), num_threads, 0, cuda_stream>>>(
+        <<<N * G, num_threads, 0, cuda_stream>>>(
             C,
             G,
             dY_data,
@@ -1261,7 +1259,7 @@ void GroupNormBackwardKernelImplInternal(
         ? warp_size
         : cuda_utils::kCUDABlockReduceNumThreads;
     ComputeBackwardFusedParamsCUDAKernel<T>
-        <<<dim3(N, G), num_threads, 0, cuda_stream>>>(
+        <<<N * G, num_threads, 0, cuda_stream>>>(
             C,
             HxW,
             G,

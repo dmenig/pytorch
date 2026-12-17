@@ -1,12 +1,14 @@
 #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
 #include <ATen/native/group_norm.h>
 
+#include <limits>
 #include <type_traits>
 #include <utility>
 
 #include <ATen/AccumulateType.h>
 #include <ATen/Dispatch.h>
 #include <ATen/core/Tensor.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <ATen/native/SharedReduceOps.h>
 #include <ATen/native/TensorIterator.h>
 #include <c10/cuda/CUDAMathCompat.h>
@@ -15,11 +17,13 @@
 #include <ATen/native/cuda/Loops.cuh>
 #include <ATen/native/cuda/MemoryAccess.cuh>
 #include <ATen/native/cuda/block_reduce.cuh>
+#include <ATen/native/cuda/channels_last_reduce.cuh>
 
 #ifndef AT_PER_OPERATOR_HEADERS
 #include <ATen/Functions.h>
 #else
 #include <ATen/ops/empty.h>
+#include <ATen/ops/zeros.h>
 #endif
 
 namespace at::native {
@@ -27,6 +31,20 @@ namespace at::native {
 namespace {
 
 constexpr int kCUDANumThreads = 256;
+// CUDA caps the z extent of a grid; the channels-last reduction kernels walk
+// the batch when N is larger.
+constexpr int64_t kMaxGridZ = 65535;
+// flexible_launch_configs takes int and runs ceil_div on its arguments, so both
+// have to stay far enough below INT_MAX that the intermediate cannot overflow.
+// The kernels stride over any reduction extent past this clamp.
+constexpr int64_t kMaxReductionExtent =
+    std::numeric_limits<int>::max() - MAX_BLOCK_SIZE * ELEMENTS_PER_THREAD;
+// The stride extent is different: grid.x is the coverage of the channel axis,
+// so clamping it would leave the channels past the clamp unwritten rather than
+// merely under-parallelized. Only keep ceil_div from overflowing; no real
+// tensor comes near this.
+constexpr int64_t kMaxStrideExtent =
+    std::numeric_limits<int>::max() - MAX_BLOCK_SIZE;
 constexpr int kReduceTileSize = 32;
 
 // Reduce across exactly 32 lanes (offsets 16, 8, 4, 2, 1).
@@ -40,6 +58,30 @@ __inline__ __device__ T ReduceSum32(T val) {
     val += WARP_SHFL_DOWN(val, offset);
   }
   return val;
+}
+
+template <typename T, typename PT, typename T_ACC>
+__device__ __forceinline__ void WriteMomentsUnitD(
+    int64_t ng,
+    T_ACC mean_th,
+    T_ACC m2n_th,
+    int64_t count_th,
+    T_ACC eps,
+    PT* __restrict__ mean,
+    PT* __restrict__ rstd,
+    T_ACC* __restrict__ mean_acc,
+    T_ACC* __restrict__ rstd_acc) {
+  const T_ACC rstd_val =
+      c10::cuda::compat::rsqrt(m2n_th / static_cast<T_ACC>(count_th) + eps);
+  mean[ng] = mean_th;
+  rstd[ng] = rstd_val;
+  // The accelerated-precision copies are separate tensors exactly when the
+  // input is reduced precision, which is not the same as PT != T_ACC: under
+  // autocast PT and T_ACC are both float over a half input.
+  if constexpr (!std::is_same_v<T, T_ACC>) {
+    mean_acc[ng] = mean_th;
+    rstd_acc[ng] = rstd_val;
+  }
 }
 
 template <int VecSize, typename T, typename PT, typename T_ACC>
@@ -213,6 +255,132 @@ __global__ void RowwiseMomentsChannelsLastCUDAKernel(
       mean_acc[ng] = m1;
       rstd_acc[ng] = rstd_val;
     }
+  }
+}
+
+// Group norm with one group per channel, which is what instance norm lowers to,
+// has D == 1, so the moments of a group are the moments of a single channel.
+// The kernels above parallelize over groups and reduce HxW inside a block,
+// which leaves almost the whole device idle at that shape: with G == C the
+// SmallD grid is only N * ceil(C / GroupsPerBlock). This one reduces the same
+// data with blockDim.x spanning channels, so a warp's reads stay contiguous,
+// and with blockDim.y and gridDim.y splitting HxW so the grid stays wide
+// regardless of C. Partial results are staged and combined by the last block
+// to arrive, following batch_norm's channels-last statistics kernel.
+template <typename T, typename PT, typename T_ACC>
+__global__ void RowwiseMomentsChannelsLastUnitDCUDAKernel(
+    int64_t N,
+    int64_t C,
+    int64_t HxW,
+    T_ACC eps,
+    const T* __restrict__ X,
+    PT* __restrict__ mean,
+    PT* __restrict__ rstd,
+    T_ACC* __restrict__ mean_acc,
+    T_ACC* __restrict__ rstd_acc,
+    volatile T_ACC* staging_data,
+    int* semaphores) {
+  const int64_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t hw_stride = blockDim.y * gridDim.y;
+  static __shared__ T_ACC shmem_mean[MAX_BLOCK_SIZE];
+  static __shared__ T_ACC shmem_m2n[MAX_BLOCK_SIZE];
+  static __shared__ int64_t shmem_count[MAX_BLOCK_SIZE];
+  __shared__ bool is_last_block_done;
+
+  // gridDim.z is capped at 65535, so walk the batch instead of mapping it one
+  // to one onto blockIdx.z. Every block steps through the same n values, so the
+  // barriers below stay uniform across the block.
+  for (int64_t n = blockIdx.z; n < N; n += gridDim.z) {
+    T_ACC mean_th = 0;
+    T_ACC m2n_th = 0;
+    // int64_t because the merged count reaches HxW, which overflows int for
+    // large volumes.
+    int64_t count_th = 0;
+    if (c < C) {
+      for (int64_t hw = blockIdx.y * blockDim.y + threadIdx.y; hw < HxW;
+           hw += hw_stride) {
+        const T_ACC x = static_cast<T_ACC>(X[(n * HxW + hw) * C + c]);
+        // welford_merge_element would recompute mean * count for every element,
+        // which loses precision when the mean is large.
+        ++count_th;
+        const T_ACC delta = x - mean_th;
+        mean_th += delta / static_cast<T_ACC>(count_th);
+        m2n_th += delta * (x - mean_th);
+      }
+    }
+    welford_merge_block_vertical(
+        count_th, mean_th, m2n_th, shmem_count, shmem_mean, shmem_m2n);
+
+    if (gridDim.y == 1) {
+      if (threadIdx.y == 0 && c < C) {
+        WriteMomentsUnitD<T, PT, T_ACC>(
+            n * C + c,
+            mean_th,
+            m2n_th,
+            count_th,
+            eps,
+            mean,
+            rstd,
+            mean_acc,
+            rstd_acc);
+      }
+      // Fall through to the barrier below rather than continuing: shmem is
+      // reused by the next batch element and the vertical merge ends on a read.
+      __syncthreads();
+      continue;
+    }
+
+    volatile T_ACC* staging_mean = staging_data;
+    volatile T_ACC* staging_m2n = &staging_data[C * gridDim.y * N];
+    // The count region is int64_t, hence twice the stride of the two T_ACC
+    // regions ahead of it; the workspace is sized to match.
+    volatile int64_t* staging_count =
+        reinterpret_cast<volatile int64_t*>(&staging_m2n[C * gridDim.y * N]);
+    const int64_t staging_index = (n * gridDim.y + blockIdx.y) * C + c;
+    if (threadIdx.y == 0 && c < C) {
+      staging_mean[staging_index] = mean_th;
+      staging_m2n[staging_index] = m2n_th;
+      staging_count[staging_index] = count_th;
+    }
+    __threadfence();
+    __syncthreads();
+
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+      const int old = atomicAdd(&semaphores[n * gridDim.x + blockIdx.x], 1);
+      is_last_block_done = (old == (gridDim.y - 1));
+      __threadfence();
+    }
+    __syncthreads();
+
+    if (is_last_block_done) {
+      count_th = 0;
+      mean_th = 0;
+      m2n_th = 0;
+      for (int64_t y = threadIdx.y; y < gridDim.y; y += blockDim.y) {
+        const int64_t index = (n * gridDim.y + y) * C + c;
+        const int64_t count_new = c < C ? staging_count[index] : 0;
+        const T_ACC mean_new = c < C ? staging_mean[index] : T_ACC(0);
+        const T_ACC m2n_new = c < C ? staging_m2n[index] : T_ACC(0);
+        welford_merge_element(
+            count_th, mean_th, m2n_th, count_new, mean_new, m2n_new);
+      }
+      welford_merge_block_vertical(
+          count_th, mean_th, m2n_th, shmem_count, shmem_mean, shmem_m2n);
+      if (threadIdx.y == 0 && c < C) {
+        WriteMomentsUnitD<T, PT, T_ACC>(
+            n * C + c,
+            mean_th,
+            m2n_th,
+            count_th,
+            eps,
+            mean,
+            rstd,
+            mean_acc,
+            rstd_acc);
+      }
+    }
+    // shmem and is_last_block_done are reused by the next batch element
+    __syncthreads();
   }
 }
 
@@ -488,85 +656,89 @@ __global__ void ComputeInternalGradientsContiguousCUDAKernel(
   }
 }
 
-template <int ChannelsPerBlock, typename T>
-__global__ void ComputeInternalGradientsChannelsLastCUDAKernel(
-    int64_t C,
-    int64_t HxW,
-    const T* __restrict__ dY,
-    const T* __restrict__ X,
-    acc_type<T, true>* __restrict__ ds,
-    acc_type<T, true>* __restrict__ db) {
-  using T_ACC = acc_type<T, true>;
-  const int64_t channel_blocks = (C + ChannelsPerBlock - 1) / ChannelsPerBlock;
-  const int64_t n = blockIdx.x / channel_blocks;
-  const int64_t first_channel =
-      (blockIdx.x % channel_blocks) * ChannelsPerBlock;
-  const int64_t local_channel = threadIdx.x % ChannelsPerBlock;
-  const int64_t hw_lane = threadIdx.x / ChannelsPerBlock;
-  const int64_t hw_step = blockDim.x / ChannelsPerBlock;
-  const int64_t c = first_channel + local_channel;
-  T_ACC sum1 = 0;
-  T_ACC sum2 = 0;
-  if (c < C) {
-    for (int64_t hw = hw_lane; hw < HxW; hw += hw_step) {
-      const int64_t index = (n * HxW + hw) * C + c;
-      const T_ACC dy = static_cast<T_ACC>(dY[index]);
-      sum1 += dy * static_cast<T_ACC>(X[index]);
-      sum2 += dy;
-    }
-  }
-
-  __shared__ T_ACC ds_shared[kCUDANumThreads];
-  __shared__ T_ACC db_shared[kCUDANumThreads];
-  ds_shared[threadIdx.x] = sum1;
-  db_shared[threadIdx.x] = sum2;
-  __syncthreads();
-  if (threadIdx.x < ChannelsPerBlock && first_channel + threadIdx.x < C) {
-    sum1 = 0;
-    sum2 = 0;
-    for (int64_t i = 0; i < hw_step; ++i) {
-      const int64_t index = i * ChannelsPerBlock + threadIdx.x;
-      sum1 += ds_shared[index];
-      sum2 += db_shared[index];
-    }
-    const int64_t nc = n * C + first_channel + threadIdx.x;
-    ds[nc] = sum1;
-    db[nc] = sum2;
-  }
-}
-
+// ds/db are per (n, c) reductions over HxW of a channels-last [N, HxW, C]
+// tensor. blockDim.x spans channels so the global reads of a warp are
+// contiguous, while blockDim.y/gridDim.y split the HxW reduction, which keeps
+// the grid wide even when C is small. Group norm with one group per channel
+// (i.e. instance norm) is exactly that case: it has D == 1, so a kernel
+// parallelized over channels alone would launch only a handful of blocks.
+// The cross-block combine follows batch_norm's channels-last reduction: each
+// gridDim.y slice stages its partial sums and the last slice to arrive
+// accumulates them.
 template <typename T>
-__global__ void ComputeInternalGradientsChannelsLastFallbackCUDAKernel(
+__global__ void ComputeInternalGradientsChannelsLastCUDAKernel(
+    int64_t N,
     int64_t C,
     int64_t HxW,
     const T* __restrict__ dY,
     const T* __restrict__ X,
     acc_type<T, true>* __restrict__ ds,
-    acc_type<T, true>* __restrict__ db) {
+    acc_type<T, true>* __restrict__ db,
+    volatile acc_type<T, true>* staging_data,
+    int* semaphores) {
   using T_ACC = acc_type<T, true>;
-  const int64_t nc = blockIdx.x;
-  const int64_t n = nc / C;
-  const int64_t c = nc % C;
-  T_ACC sum1 = 0;
-  T_ACC sum2 = 0;
-  for (int64_t hw = threadIdx.x; hw < HxW; hw += blockDim.x) {
-    const int64_t index = (n * HxW + hw) * C + c;
-    const T_ACC dy = static_cast<T_ACC>(dY[index]);
-    sum1 += dy * static_cast<T_ACC>(X[index]);
-    sum2 += dy;
-  }
-  if (blockDim.x <= C10_WARP_SIZE) {
-    sum1 = cuda_utils::WarpReduceSum<T_ACC>(sum1);
-    sum2 = cuda_utils::WarpReduceSum<T_ACC>(sum2);
-  } else {
-    __shared__ T_ACC ds_shared[C10_WARP_SIZE_UPPER_BOUND];
-    __shared__ T_ACC db_shared[C10_WARP_SIZE_UPPER_BOUND];
-    sum1 = cuda_utils::BlockReduceSum<T_ACC>(sum1, ds_shared);
-    sum2 = cuda_utils::BlockReduceSum<T_ACC>(sum2, db_shared);
-  }
-  if (threadIdx.x == 0) {
-    ds[nc] = sum1;
-    db[nc] = sum2;
+  const int64_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const int64_t hw_stride = blockDim.y * gridDim.y;
+  static __shared__ T_ACC shmem_ds[MAX_BLOCK_SIZE];
+  static __shared__ T_ACC shmem_db[MAX_BLOCK_SIZE];
+  __shared__ bool is_last_block_done;
+
+  for (int64_t n = blockIdx.z; n < N; n += gridDim.z) {
+    T_ACC sum1 = 0;
+    T_ACC sum2 = 0;
+    if (c < C) {
+      for (int64_t hw = blockIdx.y * blockDim.y + threadIdx.y; hw < HxW;
+           hw += hw_stride) {
+        const int64_t index = (n * HxW + hw) * C + c;
+        const T_ACC dy = static_cast<T_ACC>(dY[index]);
+        sum1 += dy * static_cast<T_ACC>(X[index]);
+        sum2 += dy;
+      }
+    }
+    merge_block_vertical_backward(sum1, sum2, shmem_ds, shmem_db);
+
+    if (gridDim.y == 1) {
+      if (threadIdx.y == 0 && c < C) {
+        ds[n * C + c] = sum1;
+        db[n * C + c] = sum2;
+      }
+      // See the matching comment in RowwiseMomentsChannelsLastUnitDCUDAKernel.
+      __syncthreads();
+      continue;
+    }
+
+    volatile T_ACC* staging_ds = staging_data;
+    volatile T_ACC* staging_db = &staging_data[C * gridDim.y * N];
+    const int64_t staging_index = (n * gridDim.y + blockIdx.y) * C + c;
+    if (threadIdx.y == 0 && c < C) {
+      staging_ds[staging_index] = sum1;
+      staging_db[staging_index] = sum2;
+    }
+    __threadfence();
+    __syncthreads();
+
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+      const int old = atomicAdd(&semaphores[n * gridDim.x + blockIdx.x], 1);
+      is_last_block_done = (old == (gridDim.y - 1));
+      __threadfence();
+    }
+    __syncthreads();
+
+    if (is_last_block_done) {
+      sum1 = 0;
+      sum2 = 0;
+      for (int64_t y = threadIdx.y; y < gridDim.y; y += blockDim.y) {
+        const int64_t index = (n * gridDim.y + y) * C + c;
+        sum1 += c < C ? staging_ds[index] : T_ACC(0);
+        sum2 += c < C ? staging_db[index] : T_ACC(0);
+      }
+      merge_block_vertical_backward(sum1, sum2, shmem_ds, shmem_db);
+      if (threadIdx.y == 0 && c < C) {
+        ds[n * C + c] = sum1;
+        db[n * C + c] = sum2;
+      }
+    }
+    __syncthreads();
   }
 }
 
@@ -850,8 +1022,47 @@ void GroupNormKernelImplInternal(
       ? at::cuda::warp_size()
       : cuda_utils::kCUDABlockReduceNumThreads;
   if (channels_last) {
-    if ((D == 1 || D == 2) && G >= 4 &&
-        D * HxW >= cuda_utils::kCUDABlockReduceNumThreads) {
+    if (D == 1) {
+      // One group per channel: the split reduction below writes the group
+      // statistics directly, so no per-channel merge pass is needed.
+      TORCH_CHECK(
+          C <= kMaxStrideExtent,
+          "group_norm: too many channels for the channels_last kernels, got ",
+          C);
+      dim3 block;
+      dim3 grid;
+      flexible_launch_configs(
+          std::min<int64_t>(HxW, kMaxReductionExtent),
+          C,
+          block,
+          grid,
+          /*coop_flag=*/true);
+      grid.z = std::min<int64_t>(N, kMaxGridZ);
+      // mean and m2n as T_ACC, then the counts as int64_t. Two T_ACC slots
+      // per count is tight for float and generous for double.
+      Tensor staging_data;
+      Tensor semaphores;
+      if (grid.y > 1) {
+        staging_data =
+            at::empty({4 * static_cast<int64_t>(grid.y) * N * C}, kAccTypeOpts);
+        semaphores = at::zeros(
+            {static_cast<int64_t>(grid.x) * N}, X.options().dtype(kInt));
+      }
+      RowwiseMomentsChannelsLastUnitDCUDAKernel<T, PT, T_ACC>
+          <<<grid, block, 0, cuda_stream>>>(
+              N,
+              C,
+              HxW,
+              static_cast<T_ACC>(eps),
+              X_data,
+              mean_data,
+              rstd_data,
+              mean_acc_data,
+              rstd_acc_data,
+              grid.y > 1 ? staging_data.mutable_data_ptr<T_ACC>() : nullptr,
+              grid.y > 1 ? semaphores.mutable_data_ptr<int>() : nullptr);
+    } else if (
+        D == 2 && G >= 4 && D * HxW >= cuda_utils::kCUDABlockReduceNumThreads) {
       constexpr int kGroupsPerBlock = 4;
       const int64_t group_blocks = (G + kGroupsPerBlock - 1) / kGroupsPerBlock;
       RowwiseMomentsChannelsLastSmallDCUDAKernel<kGroupsPerBlock, T, PT, T_ACC>
@@ -1205,19 +1416,39 @@ void GroupNormBackwardKernelImplInternal(
       ? warp_size
       : cuda_utils::kCUDABlockReduceNumThreads;
   if (channels_last) {
-    constexpr int kChannelsPerBlock = 16;
-    if (C >= kChannelsPerBlock &&
-        HxW >= cuda_utils::kCUDABlockReduceNumThreads) {
-      const int64_t channel_blocks =
-          (C + kChannelsPerBlock - 1) / kChannelsPerBlock;
-      ComputeInternalGradientsChannelsLastCUDAKernel<kChannelsPerBlock, T>
-          <<<N * channel_blocks, kCUDANumThreads, 0, cuda_stream>>>(
-              C, HxW, dY_data, X_data, ds_data, db_data);
-    } else {
-      ComputeInternalGradientsChannelsLastFallbackCUDAKernel<T>
-          <<<N * C, num_threads, 0, cuda_stream>>>(
-              C, HxW, dY_data, X_data, ds_data, db_data);
+    TORCH_CHECK(
+        C <= kMaxStrideExtent,
+        "group_norm backward: too many channels for the channels_last kernels, got ",
+        C);
+    dim3 block;
+    dim3 grid;
+    flexible_launch_configs(
+        std::min<int64_t>(HxW, kMaxReductionExtent),
+        C,
+        block,
+        grid,
+        /*coop_flag=*/true);
+    grid.z = std::min<int64_t>(N, kMaxGridZ);
+    // Only the multi-slice path needs to stage partial sums across blocks.
+    Tensor staging_data;
+    Tensor semaphores;
+    if (grid.y > 1) {
+      staging_data =
+          at::empty({2 * static_cast<int64_t>(grid.y) * N * C}, ds.options());
+      semaphores = at::zeros(
+          {static_cast<int64_t>(grid.x) * N}, X.options().dtype(kInt));
     }
+    ComputeInternalGradientsChannelsLastCUDAKernel<T>
+        <<<grid, block, 0, cuda_stream>>>(
+            N,
+            C,
+            HxW,
+            dY_data,
+            X_data,
+            ds_data,
+            db_data,
+            grid.y > 1 ? staging_data.mutable_data_ptr<T_ACC>() : nullptr,
+            grid.y > 1 ? semaphores.mutable_data_ptr<int>() : nullptr);
   } else {
     constexpr int kVecSize = 16 / sizeof(T);
     if (HxW % kVecSize == 0 &&

@@ -7770,6 +7770,92 @@ class TestNNDeviceType(NNTestCase):
             self.assertEqual(x.grad, x_cpu.grad)
 
     @onlyCUDA
+    @dtypes(torch.float, torch.double)
+    @parametrize_test("mean", [0, 1000])
+    def test_group_norm_channels_last_staged_reduction(self, device, dtype, mean):
+        # A large HxW splits the channels_last reduction over several blocks,
+        # which the other norm tests are too small to reach. C = 33 leaves part
+        # of the last block without a channel. The mean is large compared to the
+        # standard deviation in one case, since that is where a variance loses
+        # precision.
+        tol = 1e-9 if dtype == torch.double else 2e-3 if mean else 1e-4
+        for C, G in ((32, 32), (33, 33), (64, 8)):
+            input = torch.randn(2, C, 16, 16, 16, device=device, dtype=dtype) + mean
+            input = input.contiguous(memory_format=torch.channels_last_3d).requires_grad_()
+            weight = torch.randn(C, device=device, dtype=dtype, requires_grad=True)
+            bias = torch.randn(C, device=device, dtype=dtype, requires_grad=True)
+            grad = torch.randn_like(input)
+            out = F.group_norm(input, G, weight, bias)
+            self.assertTrue(out.is_contiguous(memory_format=torch.channels_last_3d))
+            grads = torch.autograd.grad(out, (input, weight, bias), grad)
+
+            refs = [t.detach().double().requires_grad_() for t in (input, weight, bias)]
+            groups = refs[0].reshape(2, G, -1)
+            var, avg = torch.var_mean(groups, -1, correction=0, keepdim=True)
+            normalized = ((groups - avg) / (var + 1e-5).sqrt()).reshape(input.shape)
+            ref_out = normalized * refs[1].view(-1, 1, 1, 1) + refs[2].view(-1, 1, 1, 1)
+            ref_grads = torch.autograd.grad(ref_out, refs, grad.double())
+
+            self.assertEqual(out, ref_out, atol=tol, rtol=tol, exact_dtype=False)
+            self.assertEqual(grads[0], ref_grads[0], atol=tol, rtol=tol, exact_dtype=False)
+            # These sum thousands of elements, so compare relative to their scale.
+            for g, ref_g in zip(grads[1:], ref_grads[1:]):
+                scale = ref_g.abs().max()
+                self.assertEqual(g / scale, ref_g / scale, atol=tol, rtol=0, exact_dtype=False)
+
+    @onlyCUDA
+    @dtypes(torch.float)
+    def test_group_norm_channels_last_large_batch(self, device, dtype):
+        # The channels_last kernels walk the batch along gridDim.z, which CUDA
+        # caps at 65535, so a larger batch must still launch.
+        tol = {"atol": 1e-4, "rtol": 1e-4}
+        for C, H, W in ((4, 4, 4), (8, 4, 8)):
+            N = 70000
+            mod = nn.GroupNorm(C, C).to(device=device, dtype=dtype)
+            ref_mod = deepcopy(mod)
+            input = torch.randn(N, C, H, W, device=device, dtype=dtype)
+            input = input.contiguous(memory_format=torch.channels_last).requires_grad_()
+            ref_input = input.detach().clone().contiguous().requires_grad_()
+
+            out = mod(input)
+            out.sum().backward()
+            ref_out = ref_mod(ref_input)
+            ref_out.sum().backward()
+
+            self.assertTrue(out.is_contiguous(memory_format=torch.channels_last))
+            self.assertEqual(out, ref_out, **tol)
+            self.assertEqual(input.grad, ref_input.grad, **tol)
+
+    @onlyCUDA
+    @dtypes(torch.double)
+    def test_group_norm_channels_last_many_channels(self, device, dtype):
+        # Every channel must be covered by the grid, whatever their number.
+        C = 262145
+        x = torch.randn(1, C, 2, 2, device=device, dtype=dtype)
+        x = x.contiguous(memory_format=torch.channels_last)
+        w = torch.ones(C, device=device, dtype=dtype)
+        b = torch.zeros(C, device=device, dtype=dtype)
+
+        # One group per channel exercises the forward reduction.
+        with torch.no_grad():
+            out, mean, rstd = torch.native_group_norm(x, w, b, 1, C, 4, C, 1e-5)
+            ref = torch.native_group_norm(x.contiguous(), w, b, 1, C, 4, C, 1e-5)
+        self.assertEqual(mean, ref[1])
+        self.assertEqual(rstd, ref[2])
+        self.assertEqual(out, ref[0])
+
+        # Backward uses the same grid sizing for every group count. One group
+        # per channel also puts more than 65535 groups through the per-group
+        # kernels, which channels_last InstanceNorm reaches with large C.
+        grad_out = torch.randn_like(x)
+        for G in (C, 5):
+            xg = x.detach().clone().requires_grad_()
+            xc = x.detach().clone().contiguous().requires_grad_()
+            F.group_norm(xg, G).backward(grad_out)
+            F.group_norm(xc, G).backward(grad_out)
+            self.assertEqual(xg.grad, xc.grad)
+
+    @onlyCUDA
     @dtypes(torch.half, torch.bfloat16)
     def test_group_norm_mixed_dtype(self, device, dtype):
         # fp32 affine params over a reduced-precision input: the saved stats and
